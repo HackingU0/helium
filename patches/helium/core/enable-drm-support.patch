@@ -1,0 +1,150 @@
+--- a/components/helium_services/pref_names.h
++++ b/components/helium_services/pref_names.h
+@@ -42,5 +42,9 @@ inline constexpr char kHeliumUBlockAsset
+ inline constexpr char kHeliumUBlockAssetsEnabled[] =
+     "helium.services.ublock_assets";
++
++inline constexpr char kHeliumWidevineDrmEnabled[] =
++    "helium.services.widevine_drm";
++
+ }  // namespace prefs
+ 
+ #endif  // COMPONENTS_HELIUM_SERVICES_PREF_NAMES_H_
+--- a/components/helium_services/helium_services_helpers.h
++++ b/components/helium_services/helium_services_helpers.h
+@@ -23,6 +23,7 @@ COMPONENT_EXPORT(HELIUM) bool ShouldFetc
+ COMPONENT_EXPORT(HELIUM) bool ShouldFetchBangs(const PrefService& prefs);
+ COMPONENT_EXPORT(HELIUM) bool ShouldAccessExtensionService(const PrefService& prefs);
+ COMPONENT_EXPORT(HELIUM) bool ShouldAccessUpdateService(const PrefService& prefs);
++COMPONENT_EXPORT(HELIUM) bool ShouldEnableWidevineDrm(const PrefService& prefs);
+ COMPONENT_EXPORT(HELIUM) bool ShouldAccessComponentUpdateService(const PrefService& prefs);
+ COMPONENT_EXPORT(HELIUM) bool ShouldAccessUBlockAssets(const PrefService& prefs);
+ COMPONENT_EXPORT(HELIUM) GURL GetServicesBaseURL(const PrefService& prefs);
+--- a/components/helium_services/helium_services_helpers.cc
++++ b/components/helium_services/helium_services_helpers.cc
+@@ -84,6 +84,11 @@ bool ShouldAccessUpdateService(const Pre
+             prefs.GetBoolean(prefs::kHeliumUpdateFetchingEnabled);
+ }
+ 
++bool ShouldEnableWidevineDrm(const PrefService& prefs) {
++    return ShouldAccessServices(prefs) &&
++            prefs.GetBoolean(prefs::kHeliumWidevineDrmEnabled);
++}
++
+ bool ShouldAccessComponentUpdateService(const PrefService& prefs) {
+     return ShouldAccessServices(prefs) &&
+             HasAcceptedSchema(prefs, 1) &&
+--- a/components/helium_services/schema.h
++++ b/components/helium_services/schema.h
+@@ -10,7 +10,7 @@
+ #include "components/prefs/pref_service.h"
+ #include "base/containers/fixed_flat_map.h"
+ 
+-inline constexpr int kHeliumCurrentSchemaVersion = 1;
++inline constexpr int kHeliumCurrentSchemaVersion = 2;
+ 
+ using ServicesChangelog = const base::
+     fixed_flat_map<int, std::string_view, kHeliumCurrentSchemaVersion>;
+--- a/components/helium_services/schema.cc
++++ b/components/helium_services/schema.cc
+@@ -37,8 +37,14 @@
+             "Automatic component updates are now available. They're managed by the same toggle that enables automatic browser updates.\n"
+             "From now on, you'll be notified about major changes to Helium services. Even though these notifications are extremely rare, you can choose to ignore them and accept all future changes automatically."
+-          }
++          },
++          {
++            2,
++            "Widevine DRM support is now available as an optional feature. When enabled, Helium will automatically download and install the Widevine Content Decryption Module to allow playback of DRM-protected streaming content."
++          }
+       });
+ 
+   return kHeliumSchemaChangelog;
+--- a/chrome/browser/component_updater/widevine_cdm_component_installer.cc
++++ b/chrome/browser/component_updater/widevine_cdm_component_installer.cc
+@@ -3,3 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/component_updater/widevine_cdm_component_installer.h"
++
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "components/helium_services/helium_services_helpers.h"
+@@ -200,6 +205,19 @@ void RegisterWidevineCdmComponent
+ void RegisterWidevineCdmComponent(ComponentUpdateService* cus) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  PrefService* prefs = nullptr;
++  if (g_browser_process) {
++    if (ProfileManager* pm = g_browser_process->profile_manager()) {
++      if (Profile* profile = pm->GetLastUsedProfileIfLoaded()) {
++        prefs = profile->GetPrefs();
++      }
++    }
++  }
++  if (!prefs || !helium::ShouldEnableWidevineDrm(*prefs)) {
++    return;
++  }
+   auto installer = base::MakeRefCounted<ComponentInstaller>(
+       std::make_unique<WidevineCdmComponentInstallerPolicy>());
+   installer->Register(cus, base::OnceClosure());
+ }
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -222,6 +222,7 @@ void RegisterBrowserUserPrefs(user_prefs
+     registry->RegisterBooleanPref(prefs::kHeliumUpdateFetchingEnabled, true);
+     registry->RegisterBooleanPref(prefs::kHeliumUBlockAssetsEnabled, true);
++    registry->RegisterBooleanPref(prefs::kHeliumWidevineDrmEnabled, false);
+   }
+ 
+   registry->RegisterBooleanPref(
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -371,6 +371,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::prefs::kHeliumUBlockAssetsEnabled] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kHeliumWidevineDrmEnabled] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumServicesOrigin] =
+--- a/chrome/browser/resources/settings/privacy_page/services_page.html
++++ b/chrome/browser/resources/settings/privacy_page/services_page.html
+@@ -104,6 +104,11 @@
+             <settings-toggle-button id="filterlistToggleButton"
+                 pref="{{prefs.helium.services.ublock_assets}}"
+                 label="$i18n{heliumUboToggle}"
+                 sub-label="$i18n{heliumUboToggleDescription}">
+             </settings-toggle-button>
++            <settings-toggle-button id="drmToggleButton"
++                pref="{{prefs.helium.services.widevine_drm}}"
++                label="$i18n{heliumDrmToggle}"
++                sub-label="$i18n{heliumDrmToggleDescription}">
++            </settings-toggle-button>
+         </cr-collapse>
+     </div>
+     </template>
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -2052,6 +2052,14 @@
+   <message name="IDS_SETTINGS_HELIUM_SERVICES_UBO_DESCRIPTION" desc="Description of the toggle for automatic update downloads">
+     Helium will fetch fresh filter lists for uBlock Origin. All requests to lists are proxied to protect your privacy. When disabled, default filter lists will be loaded from local storage, which are only updated along with Helium. Optional filter lists will be requested without proxying.
+   </message>
++  <message name="IDS_SETTINGS_HELIUM_SERVICES_DRM" desc="Toggle label for Widevine DRM support">
++    Allow Widevine DRM for streaming services
++  </message>
++  <message name="IDS_SETTINGS_HELIUM_SERVICES_DRM_DESCRIPTION" desc="Description of the toggle for Widevine DRM support">
++    Helium will download and install the Widevine Content Decryption Module, allowing playback of DRM-protected streaming content (e.g. Netflix, Disney+). Widevine is proprietary software from Google. We recommend only enabling this if you need it.
++  </message>
+   <message name="IDS_SETTINGS_HELIUM_SERVICES_OVERRIDE" desc="Text input for overriding the Helium services server">
+     Use your own instance of Helium services
+   </message>
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -2225,6 +2225,10 @@ void AddPrivacyStrings(content::WebUIDat
+       {"heliumUboToggle",
+         IDS_SETTINGS_HELIUM_SERVICES_UBO},
+       {"heliumUboToggleDescription",
+         IDS_SETTINGS_HELIUM_SERVICES_UBO_DESCRIPTION},
++      {"heliumDrmToggle",
++        IDS_SETTINGS_HELIUM_SERVICES_DRM},
++      {"heliumDrmToggleDescription",
++        IDS_SETTINGS_HELIUM_SERVICES_DRM_DESCRIPTION},
+       {"heliumOriginOverride", IDS_SETTINGS_HELIUM_SERVICES_OVERRIDE},
